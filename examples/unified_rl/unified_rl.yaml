@@ -105,6 +105,11 @@ worker:
       enable_gradient_checkpointing: true       # Gradient checkpointing to save memory
       trust_remote_code: false                  # Whether to trust remote code
       freeze_vision_tower: false                # Whether to freeze the vision encoder
+      lora:
+        rank: 0                                 # Set positive to enable LoRA
+        alpha: 64                               # LoRA scaling factor
+        target_modules: all-linear              # all-linear or comma-separated projection module names
+        exclude_modules: .*visual.*             # Keep vision tower out of LoRA by default
 
     # ===== Optimizer configuration =====
     optim:

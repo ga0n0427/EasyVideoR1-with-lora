@@ -1,0 +1,4 @@
+{"problem":"What is 7 multiplied by 8?","answer":"<answer>56</answer>","problem_type":"math","data_type":"text","data_source":"math-lora-smoke"}
+{"problem":"Compute (15 + 9) / 3.","answer":"<answer>8</answer>","problem_type":"math","data_type":"text","data_source":"math-lora-smoke"}
+{"problem":"If x + 5 = 12, what is x?","answer":"<answer>7</answer>","problem_type":"math","data_type":"text","data_source":"math-lora-smoke"}
+{"problem":"What is 2 to the power of 5?","answer":"<answer>32</answer>","problem_type":"math","data_type":"text","data_source":"math-lora-smoke"}

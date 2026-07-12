@@ -686,33 +686,6 @@ def ensure_abs(p: str) -> str:
     return p if os.path.isabs(p) else os.path.abspath(p)
 
 
-def resolve_lora_adapter(lora_path: str) -> tuple[str, dict]:
-    """Resolve a PEFT adapter directory from an adapter or actor checkpoint path."""
-    resolved = ensure_abs(lora_path)
-    nested_adapter = os.path.join(resolved, "lora_adapter")
-    if os.path.isfile(os.path.join(nested_adapter, "adapter_config.json")):
-        resolved = nested_adapter
-
-    config_path = os.path.join(resolved, "adapter_config.json")
-    if not os.path.isfile(config_path):
-        raise FileNotFoundError(
-            f"Could not find adapter_config.json below --lora_path={lora_path!r}. "
-            "Pass a PEFT adapter directory or an actor checkpoint containing lora_adapter/."
-        )
-
-    weight_candidates = (
-        os.path.join(resolved, "adapter_model.safetensors"),
-        os.path.join(resolved, "adapter_model.bin"),
-    )
-    if not any(os.path.isfile(candidate) for candidate in weight_candidates):
-        raise FileNotFoundError(
-            f"Could not find adapter_model.safetensors or adapter_model.bin in {resolved}."
-        )
-
-    with open(config_path, "r", encoding="utf-8") as handle:
-        return resolved, json.load(handle)
-
-
 def get_dataset_cache_dir(
     base_cache_dir: str,
     dataset_name: str,
@@ -1427,7 +1400,6 @@ class AsyncEngineEvaluator:
 async def run_async_evaluation_with_generate(
     engine,
     sampling_params,
-    lora_request=None,
     messages: List[List[dict]],
     cache_paths: List[str],
     data: List[dict],
@@ -1563,7 +1535,6 @@ async def run_async_evaluation_with_generate(
                     inputs,
                     sampling_params,
                     request_id=request_id,
-                    lora_request=lora_request,
                 )
 
                 # 创建处理任务
@@ -1654,24 +1625,6 @@ def main():
 
     # 模型配置
     parser.add_argument("--model_path", type=str, required=True)
-    parser.add_argument(
-        "--lora_path",
-        type=str,
-        default=None,
-        help="PEFT adapter directory, or an actor checkpoint containing lora_adapter/.",
-    )
-    parser.add_argument("--lora_name", type=str, default="eval-lora")
-    parser.add_argument(
-        "--max_lora_rank",
-        type=int,
-        default=64,
-        help="vLLM maximum LoRA rank; raised automatically if the adapter rank is larger.",
-    )
-    parser.add_argument(
-        "--allow_lora_base_mismatch",
-        action="store_true",
-        help="Allow loading an adapter whose configured base model differs from --model_path.",
-    )
     parser.add_argument("--model_family", type=str, default="qwen3", choices=["qwen3", "qwen25"])
     parser.add_argument("--qwen25_utils_root", type=str, default=DEFAULT_QWEN25_UTILS_ROOT)
     parser.add_argument("--output_dir", type=str, default="./output-async")
@@ -1721,26 +1674,6 @@ def main():
     args = parser.parse_args()
 
     MODEL_PATH = args.model_path
-    LORA_PATH = None
-    lora_config = None
-    lora_rank = None
-    lora_request = None
-    if args.lora_path:
-        LORA_PATH, lora_config = resolve_lora_adapter(args.lora_path)
-        adapter_base = str(lora_config.get("base_model_name_or_path", "")).rstrip("/")
-        requested_base = str(MODEL_PATH).rstrip("/")
-        if adapter_base and adapter_base != requested_base:
-            message = (
-                "LoRA adapter base model does not match --model_path: "
-                f"adapter={adapter_base!r}, model={requested_base!r}."
-            )
-            if not args.allow_lora_base_mismatch:
-                raise ValueError(message + " Use --allow_lora_base_mismatch only when the weights are equivalent.")
-            print(f"[LoRA] WARNING: {message}")
-        lora_rank = int(lora_config.get("r", args.max_lora_rank))
-        if lora_rank <= 0:
-            raise ValueError(f"Invalid LoRA rank in adapter_config.json: {lora_rank}")
-        lora_rank = max(lora_rank, args.max_lora_rank)
     BASE_CACHE_DIR = ensure_abs(args.cache_dir)
     BASE_OUTPUT_DIR = ensure_abs(args.output_dir)
     RESULT_DIR = ensure_abs(args.result_dir)
@@ -1825,30 +1758,19 @@ def main():
 
         print(f"[AsyncLLMEngine] Initializing with TP={num_gpus}...")
 
-        engine_kwargs = {
-            "model": MODEL_PATH,
-            "tensor_parallel_size": num_gpus,
-            "max_model_len": args.max_model_len,
-            "gpu_memory_utilization": args.gpu_mem_util,
-            "limit_mm_per_prompt": {"image": 1, "video": 1},
-            "enforce_eager": args.enforce_eager,
-            "enable_chunked_prefill": args.enable_chunked_prefill,
-            "max_num_seqs": args.max_num_seqs,
-            "max_num_batched_tokens": args.max_num_batched_tokens,
-            "trust_remote_code": True,
-        }
-        if LORA_PATH:
-            engine_kwargs.update(
-                enable_lora=True,
-                max_loras=1,
-                max_lora_rank=lora_rank,
-            )
-            from vllm.lora.request import LoRARequest
+        engine_args = AsyncEngineArgs(
+            model=MODEL_PATH,
+            tensor_parallel_size=num_gpus,
+            max_model_len=args.max_model_len,
+            gpu_memory_utilization=args.gpu_mem_util,
+            limit_mm_per_prompt={"image": 1, "video": 1},
+            enforce_eager=args.enforce_eager,
+            enable_chunked_prefill=args.enable_chunked_prefill,
+            max_num_seqs=args.max_num_seqs,
+            max_num_batched_tokens=args.max_num_batched_tokens,
+            trust_remote_code=True,
+        )
 
-            lora_request = LoRARequest(args.lora_name, 1, LORA_PATH)
-            print(f"[LoRA] Enabled adapter: {LORA_PATH} (rank={lora_rank})")
-
-        engine_args = AsyncEngineArgs(**engine_kwargs)
         engine = AsyncLLMEngine.from_engine_args(engine_args)
 
         sampling_params = SamplingParams(
@@ -2062,7 +1984,6 @@ def main():
                 run_async_evaluation_with_generate(
                     engine=engine,
                     sampling_params=sampling_params,
-                    lora_request=lora_request,
                     messages=messages,
                     cache_paths=cache_paths,
                     data=data,

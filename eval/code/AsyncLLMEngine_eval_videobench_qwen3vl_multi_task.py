@@ -686,6 +686,28 @@ def ensure_abs(p: str) -> str:
     return p if os.path.isabs(p) else os.path.abspath(p)
 
 
+def resolve_lora_adapter(lora_path: str) -> tuple[str, Dict[str, Any]]:
+    """Resolve a PEFT adapter directory from an adapter or actor checkpoint path."""
+    requested_path = ensure_abs(lora_path)
+    candidates = (requested_path, os.path.join(requested_path, "lora_adapter"))
+
+    for candidate in candidates:
+        config_path = os.path.join(candidate, "adapter_config.json")
+        weight_paths = (
+            os.path.join(candidate, "adapter_model.safetensors"),
+            os.path.join(candidate, "adapter_model.bin"),
+        )
+        if os.path.isfile(config_path) and any(os.path.isfile(p) for p in weight_paths):
+            with open(config_path, "r", encoding="utf-8") as handle:
+                return candidate, json.load(handle)
+
+    raise FileNotFoundError(
+        "Could not find a PEFT adapter below "
+        f"{requested_path}. Expected adapter_config.json and "
+        "adapter_model.safetensors (or adapter_model.bin)."
+    )
+
+
 def get_dataset_cache_dir(
     base_cache_dir: str,
     dataset_name: str,
@@ -1412,6 +1434,7 @@ async def run_async_evaluation_with_generate(
     start_idx: int = 0,
     max_concurrent: int = 16,
     queue_size: int = 8,  # 预加载队列大小，控制内存中缓存的视频数据量
+    lora_request=None,
 ):
     """
     使用 AsyncLLMEngine.generate() 异步生成器的评测
@@ -1535,6 +1558,7 @@ async def run_async_evaluation_with_generate(
                     inputs,
                     sampling_params,
                     request_id=request_id,
+                    lora_request=lora_request,
                 )
 
                 # 创建处理任务
@@ -1625,6 +1649,29 @@ def main():
 
     # 模型配置
     parser.add_argument("--model_path", type=str, required=True)
+    parser.add_argument(
+        "--lora_path",
+        type=str,
+        default=None,
+        help="PEFT adapter directory, or an actor checkpoint containing lora_adapter/",
+    )
+    parser.add_argument(
+        "--lora_name",
+        type=str,
+        default="eval-lora",
+        help="Adapter name used by vLLM and to separate evaluation outputs",
+    )
+    parser.add_argument(
+        "--max_lora_rank",
+        type=int,
+        default=64,
+        help="vLLM LoRA rank capacity; raised automatically when the adapter rank is higher",
+    )
+    parser.add_argument(
+        "--allow_lora_base_mismatch",
+        action="store_true",
+        help="Allow an adapter whose base_model_name_or_path differs from --model_path",
+    )
     parser.add_argument("--model_family", type=str, default="qwen3", choices=["qwen3", "qwen25"])
     parser.add_argument("--qwen25_utils_root", type=str, default=DEFAULT_QWEN25_UTILS_ROOT)
     parser.add_argument("--output_dir", type=str, default="./output-async")
@@ -1674,6 +1721,34 @@ def main():
     args = parser.parse_args()
 
     MODEL_PATH = args.model_path
+    LORA_PATH = None
+    lora_config: Optional[Dict[str, Any]] = None
+    lora_rank = None
+    lora_request = None
+
+    if args.lora_path:
+        LORA_PATH, lora_config = resolve_lora_adapter(args.lora_path)
+        adapter_base = (lora_config.get("base_model_name_or_path") or "").rstrip("/")
+        selected_base = MODEL_PATH.rstrip("/")
+        if (
+            adapter_base
+            and adapter_base != selected_base
+            and not args.allow_lora_base_mismatch
+        ):
+            raise ValueError(
+                "LoRA base-model mismatch: adapter was trained from "
+                f"{adapter_base!r}, but --model_path is {MODEL_PATH!r}. "
+                "Use a matching base model, or pass --allow_lora_base_mismatch "
+                "only when the two paths identify the same model."
+            )
+
+        lora_rank = int(lora_config.get("r", 0))
+        if lora_rank <= 0:
+            raise ValueError(
+                f"Invalid PEFT adapter rank in {LORA_PATH}: {lora_config.get('r')!r}"
+            )
+        lora_rank = max(lora_rank, args.max_lora_rank)
+
     BASE_CACHE_DIR = ensure_abs(args.cache_dir)
     BASE_OUTPUT_DIR = ensure_abs(args.output_dir)
     RESULT_DIR = ensure_abs(args.result_dir)
@@ -1684,6 +1759,8 @@ def main():
         MODEL_NAME = f"{_parent}_{_model_base}"
     else:
         MODEL_NAME = _model_base
+    if LORA_PATH:
+        MODEL_NAME = f"{MODEL_NAME}__lora_{args.lora_name}"
 
     os.makedirs(BASE_CACHE_DIR, exist_ok=True)
     os.makedirs(BASE_OUTPUT_DIR, exist_ok=True)
@@ -1758,19 +1835,30 @@ def main():
 
         print(f"[AsyncLLMEngine] Initializing with TP={num_gpus}...")
 
-        engine_args = AsyncEngineArgs(
-            model=MODEL_PATH,
-            tensor_parallel_size=num_gpus,
-            max_model_len=args.max_model_len,
-            gpu_memory_utilization=args.gpu_mem_util,
-            limit_mm_per_prompt={"image": 1, "video": 1},
-            enforce_eager=args.enforce_eager,
-            enable_chunked_prefill=args.enable_chunked_prefill,
-            max_num_seqs=args.max_num_seqs,
-            max_num_batched_tokens=args.max_num_batched_tokens,
-            trust_remote_code=True,
-        )
+        engine_kwargs = {
+            "model": MODEL_PATH,
+            "tensor_parallel_size": num_gpus,
+            "max_model_len": args.max_model_len,
+            "gpu_memory_utilization": args.gpu_mem_util,
+            "limit_mm_per_prompt": {"image": 1, "video": 1},
+            "enforce_eager": args.enforce_eager,
+            "enable_chunked_prefill": args.enable_chunked_prefill,
+            "max_num_seqs": args.max_num_seqs,
+            "max_num_batched_tokens": args.max_num_batched_tokens,
+            "trust_remote_code": True,
+        }
+        if LORA_PATH:
+            engine_kwargs.update(
+                enable_lora=True,
+                max_loras=1,
+                max_lora_rank=lora_rank,
+            )
+            from vllm.lora.request import LoRARequest
 
+            lora_request = LoRARequest(args.lora_name, 1, LORA_PATH)
+            print(f"[LoRA] Enabled adapter: {LORA_PATH} (rank={lora_rank})")
+
+        engine_args = AsyncEngineArgs(**engine_kwargs)
         engine = AsyncLLMEngine.from_engine_args(engine_args)
 
         sampling_params = SamplingParams(
@@ -1996,6 +2084,7 @@ def main():
                     start_idx=start_idx,
                     max_concurrent=args.max_concurrent,
                     queue_size=args.queue_size,
+                    lora_request=lora_request,
                 )
             )
 

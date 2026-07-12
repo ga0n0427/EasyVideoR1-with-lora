@@ -14,6 +14,15 @@ try:
     from .utils import extract_answer_math as extract_answer
     from .utils import preprocess_ground_truth, strip_math_string
 except ImportError:
+    # AutoRewardManager loads this file by path, outside its package context.
+    # Make sibling reward utilities importable in that execution mode.
+    import sys
+    from pathlib import Path
+
+    _reward_dir = str(Path(__file__).resolve().parent)
+    if _reward_dir not in sys.path:
+        sys.path.insert(0, _reward_dir)
+
     from utils import extract_answer_math as extract_answer
     from utils import preprocess_ground_truth, strip_math_string
 

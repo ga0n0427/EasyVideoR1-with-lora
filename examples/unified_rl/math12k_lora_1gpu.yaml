@@ -93,7 +93,7 @@ trainer:
   max_steps: null
   project_name: math12k_lora
   experiment_name: qwen3_4b_math12k_lora
-  logger: ["file", "wandb"]
+  logger: ["file"]
   nnodes: 1
   n_gpus_per_node: 1
   max_try_make_batch: 20

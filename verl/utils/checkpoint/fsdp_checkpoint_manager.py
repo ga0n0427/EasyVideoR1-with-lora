@@ -125,18 +125,19 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             self.model._fsdp_wrapped_module.generation_config.save_pretrained(hf_path)
             self.processing_class.save_pretrained(hf_path)
 
-        if isinstance(self.model._fsdp_wrapped_module, PeftModel):
+        peft_model = _find_peft_model(self.model)
+        if peft_model is not None:
             lora_path = os.path.join(path, "lora_adapter")
             peft_config = {}
             if self.rank == 0:
                 os.makedirs(lora_path, exist_ok=True)
-                peft_config = asdict(self.model._fsdp_wrapped_module.peft_config.get("default", {}))
+                peft_config = asdict(peft_model.peft_config.get("default", {}))
                 peft_config["task_type"] = peft_config["task_type"].value
                 peft_config["peft_type"] = peft_config["peft_type"].value
                 peft_config["target_modules"] = list(peft_config["target_modules"])
 
             sharded_lora_weights = get_peft_model_state_dict(
-                self.model._fsdp_wrapped_module, state_dict=model_state_dict
+                peft_model, state_dict=model_state_dict
             )
             cuda_device = torch.device("cuda")
             lora_weights = {

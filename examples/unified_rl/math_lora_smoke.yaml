@@ -1,0 +1,107 @@
+# One-GPU, one-step text-only LoRA smoke test.
+# Run from the repository root:
+# python3 -m verl.trainer.main config=examples/unified_rl/math_lora_smoke.yaml
+
+data:
+  train_files: examples/unified_rl/math_lora_smoke.jsonl
+  val_files: examples/unified_rl/math_lora_smoke.jsonl
+  prompt_key: problem
+  answer_key: answer
+  image_key: images
+  video_key: videos
+  image_dir: null
+  use_preprocessed_videos: false
+  video_source_mode: realtime_only
+  max_prompt_length: 512
+  max_response_length: 128
+  filter_overlong_prompts: false
+  rollout_batch_size: 2
+  mini_rollout_batch_size: null
+  val_batch_size: 2
+  format_prompt: examples/unified_rl/format_prompt/unified.jinja
+  override_chat_template: null
+  shuffle: false
+  seed: 1
+
+algorithm:
+  adv_estimator: grpo
+  disable_kl: true
+  use_kl_loss: false
+  online_filtering: false
+
+worker:
+  actor:
+    global_batch_size: 1
+    micro_batch_size_per_device_for_update: 1
+    micro_batch_size_per_device_for_experience: 1
+    max_grad_norm: 1.0
+    padding_free: false
+    dynamic_batching: true
+    max_token_len_per_gpu: 1024
+    ulysses_size: 1
+    model:
+      model_path: Qwen/Qwen3-4B
+      enable_gradient_checkpointing: true
+      trust_remote_code: false
+      freeze_vision_tower: false
+      lora:
+        rank: 8
+        alpha: 16
+        target_modules: all-linear
+        exclude_modules: .*visual.*
+    optim:
+      lr: 1.0e-5
+      weight_decay: 0.01
+      strategy: adamw
+      lr_warmup_ratio: 0.0
+    fsdp:
+      enable_full_shard: true
+      enable_cpu_offload: false
+      enable_rank0_init: true
+      torch_dtype: bf16
+    offload:
+      offload_params: true
+      offload_optimizer: true
+
+  rollout:
+    n: 2
+    temperature: 1.0
+    top_p: 1.0
+    gpu_memory_utilization: 0.35
+    enforce_eager: true
+    enable_chunked_prefill: true
+    tensor_parallel_size: 1
+    max_num_batched_tokens: 2048
+    disable_tqdm: true
+    enable_mix_policy: false
+
+  ref:
+    fsdp:
+      enable_full_shard: true
+      enable_cpu_offload: false
+      enable_rank0_init: true
+    offload:
+      offload_params: false
+
+  reward:
+    reward_function: examples/unified_rl/reward_function/unified.py:compute_score
+
+trainer:
+  total_epochs: 1
+  max_steps: 1
+  project_name: lora_smoke
+  experiment_name: qwen3_4b_math_lora_smoke
+  logger: ["file"]
+  nnodes: 1
+  n_gpus_per_node: 1
+  max_try_make_batch: 2
+  val_freq: -1
+  val_before_train: false
+  val_only: false
+  val_generations_to_log: 0
+  save_freq: 1
+  save_limit: 2
+  save_model_only: true
+  save_checkpoint_path: checkpoints/lora_smoke/qwen3_4b_math_lora_smoke
+  load_checkpoint_path: null
+  find_last_checkpoint: false

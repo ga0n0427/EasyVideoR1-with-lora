@@ -34,6 +34,14 @@ from transformers import PreTrainedModel, PreTrainedTokenizer, ProcessorMixin
 from .checkpoint_manager import BaseCheckpointManager
 
 
+def _find_peft_model(module: torch.nn.Module) -> Optional[PeftModel]:
+    """Return the PEFT wrapper even when FSDP adds intermediate wrappers."""
+    for submodule in module.modules():
+        if isinstance(submodule, PeftModel):
+            return submodule
+    return None
+
+
 class FSDPCheckpointManager(BaseCheckpointManager):
     """
     A checkpoint manager that saves and loads

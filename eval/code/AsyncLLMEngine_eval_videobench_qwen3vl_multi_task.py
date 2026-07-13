@@ -347,6 +347,7 @@ def build_prompt_text(
     problem_type: str,
     thinking_mode: bool,
     image_hint: str = "",
+    qwen25_direct_answer: bool = False,
 ) -> str:
     if problem_type in ("REC", "SSR", "CRR"):
         if model_family == "qwen25":
@@ -356,6 +357,15 @@ def build_prompt_text(
         return image_hint + tpl.format(question)
 
     if model_family == "qwen25":
+        if qwen25_direct_answer:
+            if problem_type == "multiple choice":
+                return (
+                    image_hint
+                    + question
+                    + "\nRespond with only the letter of the correct option."
+                )
+            return image_hint + question + "\nProvide only the final answer."
+
         suffix = TYPE_SUFFIX_qwen25.get(problem_type, TYPE_SUFFIX_qwen25["free-form"])
         return image_hint + QUESTION_TEMPLATE_qwen25.format(Question=question) + suffix
 
@@ -1708,6 +1718,11 @@ def main():
 
     # Thinking 模型配置
     parser.add_argument("--thinking_mode", action="store_true")
+    parser.add_argument(
+        "--qwen25_direct_answer",
+        action="store_true",
+        help="For Qwen2.5-VL, bypass the built-in CoT wrapper and request only the final answer.",
+    )
 
     # 样本数量控制
     parser.add_argument("--max_samples", type=int, default=None,
@@ -1761,6 +1776,8 @@ def main():
         MODEL_NAME = _model_base
     if LORA_PATH:
         MODEL_NAME = f"{MODEL_NAME}__lora_{args.lora_name}"
+    if args.qwen25_direct_answer:
+        MODEL_NAME = f"{MODEL_NAME}__direct"
 
     os.makedirs(BASE_CACHE_DIR, exist_ok=True)
     os.makedirs(BASE_OUTPUT_DIR, exist_ok=True)
@@ -2047,6 +2064,7 @@ def main():
                         ex["problem_type"],
                         args.thinking_mode,
                         image_hint=image_hint,
+                        qwen25_direct_answer=args.qwen25_direct_answer,
                     )
                 })
 

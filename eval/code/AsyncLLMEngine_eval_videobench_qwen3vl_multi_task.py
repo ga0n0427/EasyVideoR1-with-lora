@@ -31,6 +31,8 @@ import time
 import asyncio
 import importlib
 import importlib.util
+import shutil
+import tempfile
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple, Any, Set
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -716,6 +718,114 @@ def resolve_lora_adapter(lora_path: str) -> tuple[str, Dict[str, Any]]:
         f"{requested_path}. Expected adapter_config.json and "
         "adapter_model.safetensors (or adapter_model.bin)."
     )
+
+
+def _lora_adapter_signature(adapter_path: str) -> Dict[str, Any]:
+    """Build a lightweight identity for an adapter without hashing large tensors."""
+    files = []
+    for filename in ("adapter_config.json", "adapter_model.safetensors", "adapter_model.bin"):
+        path = os.path.join(adapter_path, filename)
+        if not os.path.isfile(path):
+            continue
+        stat = os.stat(path)
+        files.append(
+            {
+                "name": filename,
+                "size": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+            }
+        )
+
+    if not any(item["name"] != "adapter_config.json" for item in files):
+        raise FileNotFoundError(f"No adapter weights found below {adapter_path}")
+
+    return {
+        "adapter_path": os.path.realpath(adapter_path),
+        "files": files,
+    }
+
+
+def _safe_model_component(value: str) -> str:
+    value = value.rstrip("/")
+    value = os.path.basename(value) or "model"
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", value)
+
+
+def merge_lora_adapter_for_eval(
+    base_model_path: str,
+    adapter_path: str,
+    merged_model_root: str,
+    lora_name: str,
+) -> str:
+    """Merge a PEFT adapter into its VL base and cache a dense model for vLLM.
+
+    vLLM 0.11.0 cannot initialize Qwen3-VL with a dynamic LoRA adapter.  A
+    dense merged checkpoint avoids that vLLM code path while preserving the
+    adapter's inference weights.  The source adapter is never modified.
+    """
+    from peft import PeftModel
+    from transformers import AutoModelForImageTextToText
+
+    base_model_path = ensure_abs(base_model_path) if os.path.isdir(base_model_path) else base_model_path
+    adapter_signature = _lora_adapter_signature(adapter_path)
+    merge_identity = {
+        "format_version": 1,
+        "base_model_path": base_model_path.rstrip("/"),
+        "adapter": adapter_signature,
+    }
+    digest = hashlib.sha256(
+        json.dumps(merge_identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:12]
+
+    merged_model_root = ensure_abs(merged_model_root)
+    os.makedirs(merged_model_root, exist_ok=True)
+    merged_name = (
+        f"{_safe_model_component(base_model_path)}__"
+        f"{_safe_model_component(lora_name)}__{digest}"
+    )
+    merged_model_path = os.path.join(merged_model_root, merged_name)
+    manifest_path = os.path.join(merged_model_path, "lora_merge_manifest.json")
+
+    if os.path.isfile(manifest_path) and os.path.isfile(os.path.join(merged_model_path, "config.json")):
+        with open(manifest_path, "r", encoding="utf-8") as handle:
+            existing_identity = json.load(handle)
+        if existing_identity == merge_identity:
+            print(f"[LoRA] Reusing merged model: {merged_model_path}")
+            return merged_model_path
+
+    if os.path.exists(merged_model_path):
+        raise FileExistsError(
+            f"Merged-model path already exists but is incomplete or belongs to a different adapter: "
+            f"{merged_model_path}. Choose --merged_model_dir with a new location or remove that "
+            "incomplete directory after inspecting it."
+        )
+
+    temp_dir = tempfile.mkdtemp(prefix=f".{merged_name}.tmp-", dir=merged_model_root)
+    try:
+        print(f"[LoRA] Merging adapter {adapter_path} into {base_model_path} on CPU...")
+        base_model = AutoModelForImageTextToText.from_pretrained(
+            base_model_path,
+            torch_dtype=torch.bfloat16,
+            device_map="cpu",
+            low_cpu_mem_usage=True,
+            trust_remote_code=True,
+        )
+        peft_model = PeftModel.from_pretrained(base_model, adapter_path, is_trainable=False)
+        merged_model = peft_model.merge_and_unload()
+        merged_model.save_pretrained(temp_dir, safe_serialization=True)
+        AutoProcessor.from_pretrained(base_model_path, trust_remote_code=True).save_pretrained(temp_dir)
+        with open(os.path.join(temp_dir, "lora_merge_manifest.json"), "w", encoding="utf-8") as handle:
+            json.dump(merge_identity, handle, indent=2, ensure_ascii=False)
+
+        # Publish only a complete merged checkpoint, so interrupted merges are never reused.
+        os.replace(temp_dir, merged_model_path)
+        temp_dir = None
+    finally:
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    print(f"[LoRA] Merged model saved to: {merged_model_path}")
+    return merged_model_path
 
 
 def get_dataset_cache_dir(
@@ -1672,6 +1782,20 @@ def main():
         help="Adapter name used by vLLM and to separate evaluation outputs",
     )
     parser.add_argument(
+        "--merge_lora",
+        action="store_true",
+        help=(
+            "Merge --lora_path into --model_path before evaluation and run vLLM without "
+            "dynamic LoRA. This works around vLLM Qwen3-VL dynamic-LoRA limitations."
+        ),
+    )
+    parser.add_argument(
+        "--merged_model_dir",
+        type=str,
+        default="./eval/merged_models",
+        help="Directory used to cache dense checkpoints created by --merge_lora.",
+    )
+    parser.add_argument(
         "--max_lora_rank",
         type=int,
         default=64,
@@ -1741,6 +1865,9 @@ def main():
     lora_rank = None
     lora_request = None
 
+    if args.merge_lora and not args.lora_path:
+        parser.error("--merge_lora requires --lora_path")
+
     if args.lora_path:
         LORA_PATH, lora_config = resolve_lora_adapter(args.lora_path)
         adapter_base = (lora_config.get("base_model_name_or_path") or "").rstrip("/")
@@ -1764,6 +1891,14 @@ def main():
             )
         lora_rank = max(lora_rank, args.max_lora_rank)
 
+        if args.merge_lora:
+            MODEL_PATH = merge_lora_adapter_for_eval(
+                base_model_path=MODEL_PATH,
+                adapter_path=LORA_PATH,
+                merged_model_root=args.merged_model_dir,
+                lora_name=args.lora_name,
+            )
+
     BASE_CACHE_DIR = ensure_abs(args.cache_dir)
     BASE_OUTPUT_DIR = ensure_abs(args.output_dir)
     RESULT_DIR = ensure_abs(args.result_dir)
@@ -1775,7 +1910,8 @@ def main():
     else:
         MODEL_NAME = _model_base
     if LORA_PATH:
-        MODEL_NAME = f"{MODEL_NAME}__lora_{args.lora_name}"
+        lora_mode = "merged_lora" if args.merge_lora else "lora"
+        MODEL_NAME = f"{MODEL_NAME}__{lora_mode}_{args.lora_name}"
     if args.qwen25_direct_answer:
         MODEL_NAME = f"{MODEL_NAME}__direct"
 
@@ -1864,7 +2000,7 @@ def main():
             "max_num_batched_tokens": args.max_num_batched_tokens,
             "trust_remote_code": True,
         }
-        if LORA_PATH:
+        if LORA_PATH and not args.merge_lora:
             engine_kwargs.update(
                 enable_lora=True,
                 max_loras=1,
@@ -1874,6 +2010,8 @@ def main():
 
             lora_request = LoRARequest(args.lora_name, 1, LORA_PATH)
             print(f"[LoRA] Enabled adapter: {LORA_PATH} (rank={lora_rank})")
+        elif LORA_PATH:
+            print(f"[LoRA] Using merged adapter weights from: {LORA_PATH}")
 
         engine_args = AsyncEngineArgs(**engine_kwargs)
         engine = AsyncLLMEngine.from_engine_args(engine_args)
